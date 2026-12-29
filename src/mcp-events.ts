@@ -7,6 +7,7 @@ import {
   type EventAuthorizationReference,
   type EventSubscription,
   type EventSubscriptionIdentity,
+  type EventSubscriptionInput,
 } from './events.js';
 import { fetchWithoutRedirect, RedirectResponseError } from './fetch-no-redirect.js';
 import { logSubscriptionDiagnostic, type SubscriptionPhase } from './subscription-diagnostics.js';
@@ -16,14 +17,10 @@ const DEFAULT_SUBSCRIPTION_TTL_MS = 24 * 60 * 60 * 1000;
 const MIN_SUBSCRIPTION_TTL_MS = 5 * 60 * 1000;
 const MAX_EVENT_BYTES = 256 * 1024;
 
-export interface EventSubscriptionInput extends EventSubscriptionIdentity {
-  secret: string;
-  refreshBefore: string;
-  authorization?: EventAuthorizationReference;
-}
+export type { EventSubscriptionInput } from './events.js';
 
 export interface EventSubscriptionBackend {
-  subscribe(subscription: EventSubscriptionInput): Promise<{ id: string; refreshBefore: string }>;
+  subscribe(subscription: EventSubscriptionInput): Promise<Pick<EventSubscriptionInput, 'id' | 'refreshBefore'>>;
   unsubscribe(identity: EventSubscriptionIdentity): Promise<void>;
   callbackVerified?(principal: string, url: string, now: number): Promise<boolean>;
   recordCallbackVerification?(principal: string, url: string, expiresAt: number): Promise<void>;
@@ -158,11 +155,8 @@ async function dispatchEventMethod(
           logSubscriptionDiagnostic(phase, 'cached');
         }
         phase = 'authorization';
-        if (auth.authorizedUntil !== undefined) {
-          subscription.refreshBefore = new Date(Math.min(Date.parse(subscription.refreshBefore), auth.authorizedUntil)).toISOString();
-          if (Date.parse(subscription.refreshBefore) <= Date.now()) {
-            throw new EventProtocolError(-32001, 'The authorization expired during callback verification.');
-          }
+        if (auth.authorizedUntil !== undefined && auth.authorizedUntil <= Date.now()) {
+          throw new EventProtocolError(-32001, 'The authorization expired during callback verification.');
         }
         phase = 'storage';
         logSubscriptionDiagnostic(phase, 'started');
@@ -201,14 +195,13 @@ function parseSubscription(params: Record<string, unknown>, principal: string, a
   if (ttl !== undefined && ttl !== null && (!Number.isSafeInteger(ttl) || (ttl as number) < MIN_SUBSCRIPTION_TTL_MS)) {
     throw new EventProtocolError(-32602, 'ttlMs must be null or an integer of at least five minutes.');
   }
-  let ttlMs = ttl === null ? DEFAULT_SUBSCRIPTION_TTL_MS
-    : ttl === undefined ? DEFAULT_SUBSCRIPTION_TTL_MS
-      : Math.min(ttl as number, DEFAULT_SUBSCRIPTION_TTL_MS);
-  if (authorizedUntil !== undefined) ttlMs = Math.min(ttlMs, authorizedUntil - Date.now());
-  if (ttlMs < MIN_SUBSCRIPTION_TTL_MS) {
+  const now = Date.now();
+  const grantBacked = params.name === MENTION_EVENT_NAME && authorizedUntil !== undefined;
+  const ttlMs = typeof ttl === 'number' ? Math.min(ttl, DEFAULT_SUBSCRIPTION_TTL_MS) : DEFAULT_SUBSCRIPTION_TTL_MS;
+  const deadline = grantBacked ? now + ttlMs : Math.min(now + ttlMs, authorizedUntil ?? Infinity);
+  if (deadline - now < MIN_SUBSCRIPTION_TTL_MS || (authorizedUntil !== undefined && authorizedUntil <= now)) {
     throw new EventProtocolError(-32001, 'The authorization expires too soon to create or refresh this subscription.');
   }
-  const refreshBefore = new Date(Date.now() + ttlMs).toISOString();
   const name = params.name;
   const arguments_ = {} as Record<string, never>;
   return {
@@ -218,7 +211,8 @@ function parseSubscription(params: Record<string, unknown>, principal: string, a
     arguments: arguments_,
     url,
     secret: delivery.secret,
-    refreshBefore,
+    refreshBefore: grantBacked && ttl === null ? null : new Date(deadline).toISOString(),
+    ...(grantBacked ? { tokenExpiresAt: authorizedUntil } : {}),
   };
 }
 

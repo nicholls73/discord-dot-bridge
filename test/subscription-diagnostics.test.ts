@@ -107,6 +107,20 @@ describe('safe subscription diagnostics', () => {
     expect(log).toHaveBeenCalledWith(expect.objectContaining({ phase: 'validation', reason: 'failed', rpc_code: -32602 }));
   });
 
+  it('refuses a persistent subscription if the signing challenge outlasts the access token', async () => {
+    const events = backend();
+    const expires = Date.now() + 1000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(expires - 1000);
+    try {
+      const response = await handleEventProtocolRequest(request({ ...input, ttlMs: null }), events,
+        { ...auth, authorizedUntil: expires }, async () => { clock.mockReturnValue(expires); });
+      expect(await response!.json()).toMatchObject({ error: { code: -32001 } });
+      expect(events.subscribe).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('classifies a subscription after an earlier reply call in one permission parse', async () => {
     const clone = vi.spyOn(Request.prototype, 'clone');
     const response = await handleAuthenticatedMcp(new Request(`${issuer}/mcp`, {
