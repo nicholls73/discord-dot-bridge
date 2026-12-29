@@ -499,6 +499,36 @@ describe('BridgeState Durable Object outbox', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it.each(['revocation', 'loss of reply scope', 'expiry'] as const)(
+    'blocks queued delivery after %s during the Discord membership lookup', async (reason) => {
+      let now = Date.parse('2026-10-04T12:00:00.000Z');
+      const tokenExpiresAt = now + 60_000;
+      const grantDeadline = tokenExpiresAt + 5_000;
+      const env = mentionGrantEnv(tokenExpiresAt, () => now, { expiresAt: grantDeadline / 1000 });
+      const storage = new MemoryStorage();
+      const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+      const discord = memberFetch();
+      const bridge = new BridgeStateDO({ storage, waitUntil: () => undefined } as never, env,
+        { ...testRuntime(discord, () => now), fetch });
+      await bridge.subscribe({ ...testSubscription(now), tokenExpiresAt, refreshBefore: null });
+      await grantUser(bridge);
+      await bridge.recordMention(candidate);
+      await bridge.stopTyping((await bridge.getOrigin(candidate.messageId))!);
+      now = grantDeadline - 500;
+      discord.mockClear().mockImplementationOnce(async () => {
+        if (reason === 'expiry') now = grantDeadline + 1_300;
+        else env.OAUTH_KV = mentionGrantEnv(tokenExpiresAt, () => now,
+          reason === 'revocation' ? null : { scope: ['discord:read'] }).OAUTH_KV;
+        return Response.json({ user: { id: candidate.authorId }, roles: [] });
+      });
+      await bridge.alarm();
+      expect(discord).toHaveBeenCalledOnce();
+      expect(fetch).not.toHaveBeenCalled();
+      expect((await storage.list({ prefix: 'delivery:' })).size).toBe(0);
+      expect((await storage.list({ prefix: 'subscription:' })).size).toBe(0);
+    },
+  );
+
   it('keeps a listener if its token expires during the last token lookup', async () => {
     let now = Date.parse('2026-10-04T12:00:00.000Z');
     const tokenExpiresAt = now + 60_000;

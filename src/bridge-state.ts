@@ -1795,8 +1795,6 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
           await this.sendDelivery(key, subscription, delivery);
         });
       } else {
-        // Replacing a grant or unsubscribing clears its queue during the checks above.
-        if (!await this.ctx.storage.get(key)) continue;
         await this.sendDelivery(key, subscription, delivery);
       }
     }
@@ -1810,6 +1808,13 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
 
   private async sendDelivery(key: string, subscription: EventSubscription, delivery: PendingDelivery): Promise<void> {
     try {
+      // The grant can expire or be revoked while Discord checks membership.
+      if (!await this.isSubscriptionAuthorized(subscription)) {
+        await this.removeSubscription(subscription);
+        return;
+      }
+      // Unsubscribing or replacing a grant clears its queue during those reads.
+      if (!await this.ctx.storage.get(key)) return;
       validateCallbackUrl(subscription.url);
       const result = await postSignedEvent(subscription, delivery.event, this.webhookFetch, this.now());
       if (result.accepted || result.status === 410 || result.status === 413) {
