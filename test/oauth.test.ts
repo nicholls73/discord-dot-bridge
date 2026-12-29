@@ -1,7 +1,7 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { handleAuthorization } from '../src/oauth.js';
+import { createOAuthProvider, handleAuthorization } from '../src/oauth.js';
 import adminCss from '../src/admin.css.txt';
 import type { Env } from '../src/types.js';
 import { TASK_MANAGE_SCOPE } from '../src/task-reminders.js';
@@ -29,7 +29,13 @@ function memoryKv(): KVNamespace {
   const values = new Map<string, string>();
   return {
     async put(key: string, value: string) { values.set(key, value); },
-    async get(key: string) { return values.get(key) ?? null; },
+    async get(key: string, options?: { type: string }) {
+      const value = values.get(key) ?? null;
+      return value && options?.type === 'json' ? JSON.parse(value) : value;
+    },
+    async list({ prefix }: { prefix: string }) {
+      return { list_complete: true, keys: [...values.keys()].filter((key) => key.startsWith(prefix)).map((name) => ({ name })) };
+    },
     async delete(key: string) { values.delete(key); },
   } as unknown as KVNamespace;
 }
@@ -91,6 +97,70 @@ function scopeInput(html: string, scope: string): string {
 }
 
 describe('OAuth authorization route', () => {
+  it.each([false, true])('issues and rotates a grant with the owner’s chosen lifetime (until revoked: %s)', async (persistent) => {
+    const issuer = oauthRequest.issuer;
+    const kv = memoryKv();
+    const env = { ACCESS_OWNER_EMAIL: owner, MCP_ISSUER_URL: issuer, OAUTH_KV: kv };
+    const provider = createOAuthProvider(env, async () => true);
+    const send = (path: string, init?: RequestInit) => provider.fetch(new Request(issuer + path, init), env, {} as ExecutionContext);
+    const registration = await send('/oauth/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ redirect_uris: [oauthRequest.redirectUri], token_endpoint_auth_method: 'none',
+        client_name: 'Example client', grant_types: ['authorization_code', 'refresh_token'] }),
+    });
+    const { client_id } = await registration.json() as { client_id: string };
+    const verifier = 'synthetic-code-verifier-for-connection-lifetime-test';
+    const query = new URLSearchParams({ client_id, response_type: 'code', redirect_uri: oauthRequest.redirectUri,
+      resource: oauthRequest.resource, scope: 'discord:read discord:reply', state: 'example',
+      code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') });
+    const page = await send(`/authorize?${query}`);
+    const html = await page.text();
+    expect(page.status).toBe(200);
+    const handle = html.match(/name="handle" value="([^"]+)"/)![1];
+    const form = new URLSearchParams({ handle, decision: 'approve' });
+    form.append('scope', 'discord:read');
+    form.append('scope', 'discord:reply');
+    if (persistent) form.set('until_revoked', 'yes');
+    const approval = await send('/authorize', { method: 'POST', body: form,
+      headers: { cookie: page.headers.get('set-cookie')!.split(';')[0], origin: issuer } });
+    expect(approval.status).toBe(302);
+    const code = new URL(approval.headers.get('location')!).searchParams.get('code')!;
+    const exchange = async (fields: Record<string, string>) => {
+      const response = await send('/oauth/token', { method: 'POST',
+        body: new URLSearchParams({ client_id, resource: oauthRequest.resource, ...fields }) });
+      expect(response.status).toBe(200);
+      const token = await response.json() as { refresh_token: string; expires_in: number };
+      expect(token.expires_in).toBe(3600);
+      const grant = JSON.parse((await kv.get(`grant:${owner}:${token.refresh_token.split(':')[1]}`))!);
+      expect(grant).toMatchObject({ userId: owner, clientId: client_id, resource: oauthRequest.resource,
+        scope: ['discord:read', 'discord:reply'], refreshTokenId: expect.any(String) });
+      if (persistent) {
+        expect(grant.expiresAt).toBeUndefined();
+        expect(grant.metadata.untilRevoked).toBe(true);
+      } else {
+        expect(grant.expiresAt - Math.floor(Date.now() / 1000)).toBeCloseTo(30 * 86_400, -1);
+      }
+      return token.refresh_token;
+    };
+    const refresh = await exchange({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: oauthRequest.redirectUri });
+    const issuedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(issuedAt + (persistent ? 45 * 86_400_000 : 0));
+    let rotated: string;
+    try {
+      rotated = await exchange({ grant_type: 'refresh_token', refresh_token: refresh });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(rotated).not.toBe(refresh);
+    const revoke = await send('/oauth/token', { method: 'POST',
+      body: new URLSearchParams({ client_id, token: rotated, token_type_hint: 'refresh_token' }) });
+    expect(revoke.status).toBe(200);
+    expect(await kv.get(`grant:${owner}:${rotated.split(':')[1]}`)).toBeNull();
+    const checkbox = html.match(/<input[^>]*name="until_revoked"[^>]*>/)?.[0];
+    expect(checkbox).toContain('type="checkbox"');
+    expect(checkbox).not.toContain('checked');
+  });
+
   it('requires owner authentication before starting consent', async () => {
     const provider = helpers();
     const response = await handleAuthorization(

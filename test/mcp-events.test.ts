@@ -24,6 +24,37 @@ const subscription: EventSubscriptionInput = {
 };
 
 describe('MCP webhook event security', () => {
+  it.each([
+    [null, null],
+    [undefined, 86_400_000],
+    [600_000, 600_000],
+  ] as const)('honours mention ttlMs %s across a token renewal', async (ttlMs, lifetime) => {
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const backend = {
+        subscribe: vi.fn(async (input: EventSubscriptionInput) => ({ id: input.id, refreshBefore: input.refreshBefore })),
+        unsubscribe: vi.fn(),
+        callbackVerified: async () => true,
+      };
+      const response = await handleEventProtocolRequest(new Request('https://bridge.example.test/mcp', {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'events/subscribe', params: {
+          name: subscription.name, arguments: {}, ttlMs, delivery: { mode: 'webhook', url: subscription.url, secret },
+        } }),
+      }), backend, {
+        principal: subscription.principal, canRead: true, canReply: true, eventsEnabled: true,
+        authorizedUntil: now + 60_000,
+        authorization: { tokenId: 'token', grantId: 'grant', clientId: 'client', audience: 'https://bridge.example.test/mcp' },
+      });
+      const expected = lifetime === null ? null : new Date(now + lifetime).toISOString();
+      expect(await response!.json()).toMatchObject({ result: { refreshBefore: expected } });
+      expect(backend.subscribe.mock.calls[0]![0]).toMatchObject({ tokenExpiresAt: now + 60_000 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('lists task events only when configured and requires both separately consented scopes to subscribe', async () => {
     const backend = {
       subscribe: vi.fn(async (value: EventSubscriptionInput) => ({ id: value.id, refreshBefore: value.refreshBefore })),

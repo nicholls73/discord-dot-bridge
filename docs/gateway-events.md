@@ -18,7 +18,13 @@ Terraform creates separate owner-only Cloudflare Access applications for `/admin
 
 Existing MCP connections do not gain new scopes automatically. Reconnect and explicitly approve `discord:reply` before subscribing if needed. On the consent screen, the owner can also select any optional channel scope even when the client requested only the core scopes. These choices are unchecked by default, and only selected scopes are granted. The channel tools are listed for the authenticated owner before their optional scopes are granted; calling one without its scope returns an OAuth `insufficient_scope` challenge before Discord or storage access. The [MCP step-up flow](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization#scope-challenge-handling) says user-facing clients should attempt reauthorization for the added scope. If the connected host does not start that flow, reconnect through its normal UI and select the scope on consent. Confirm that only intended scopes were granted.
 
-Subscriptions expire after at most 24 hours and are capped at the OAuth token expiry. The client must refresh before `refreshBefore`. If Discord closes the Gateway with `4014`, correct the bot's intent configuration, then refresh its existing authorised subscription. A refresh clears the terminal-stop marker; deployment alone does not. Verify **Ready** in admin and a same-channel reply. Avoid duplicate subscriptions or polling automations.
+### Keep the listener connected
+
+On the owner consent screen, **Keep connected until revoked** lets this client renew all selected permissions until you revoke the grant. It starts unchecked. Leaving it off keeps the 30-day sign-in limit. Access tokens still expire after one hour. Deploying an update leaves existing grants and saved subscription deadlines unchanged.
+
+New mention subscriptions follow the original OAuth grant across access-token renewals. A host that requests `ttlMs: null` receives `refreshBefore: null`. For omitted or numeric lifetimes the host must renew before the returned deadline, at most 24 hours away. Task subscriptions remain capped by their access token. Revoking the original grant or losing required permissions stops delivery. A replacement grant cannot take over an old subscription.
+
+If **Gateway connection** shows **Idle** with zero subscriptions, first check that the dot is connected. Reconnect if its grant expired or you want to change the consent choice. Then restart the existing mention listener in the connected dot. Signing in or deploying alone cannot recreate it. If Discord closed the Gateway with `4014`, correct the bot's intent configuration before refreshing the subscription. Verify **Ready** and a same-channel reply using the [canary](#canary-sequence). Avoid duplicate subscriptions or polling automations.
 
 ## Runtime approval and revocation
 
@@ -43,7 +49,7 @@ The optional `discord:message:send` scope exposes `discord_send_message`; `disco
 
 Both writing tools accept optional `mentionUserIds` with explicit current authorized human member IDs. When omitted or empty, all mentions are disabled; the adapter never enables role or everyone mentions. If the message text contains other mention syntax, Discord does not notify those users. Recheck the bot's permissions and channel overwrites if a tool reports a permission failure. The OAuth scopes do not grant Discord permissions by themselves; the bot's server install and channel configuration remain separate.
 
-The dot does not start the Gateway connection until an MCP Events subscription exists. One `BridgeStateDO` owns the persistent WebSocket, heartbeat alarms, resume state, accepted origin messages, and durable callback outbox. A subscription is capped at the OAuth token expiry and is removed when that OAuth token record is revoked. Stored origins expire after seven days.
+The Gateway runs only while a [mention subscription](#keep-the-listener-connected) is active. One `BridgeStateDO` owns the persistent WebSocket, heartbeat alarms, resume state, accepted origin messages, and durable callback outbox. Stored origins expire after seven days.
 
 ## Bot account and bot role mentions
 

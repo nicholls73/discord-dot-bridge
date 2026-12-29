@@ -105,7 +105,20 @@ async function grantUser(bridge: BridgeStateDO, userId = candidate.authorId) {
   await bridge.mutateDiscordAuthorization({ action: 'grant-user', guildId: candidate.guildId, id: userId });
 }
 
-function testSubscription(now: number): EventSubscriptionInput {
+function mentionGrantEnv(tokenExpiresAt: number, now: () => number, change: object | null = {}) {
+  const { grantId, clientId, tokenId, audience } = testAuthorization;
+  const userId = 'owner@example.test';
+  const scope = ['discord:read', 'discord:reply'];
+  const grant = change && { id: grantId, clientId, userId, scope, resource: audience, refreshTokenId: 'refresh',
+    expiresAt: 4_000_000_000, ...change };
+  return { ...testEnv(), OAUTH_KV: { get: async (key: string) => {
+    if (key === `grant:${userId}:${grantId}`) return grant;
+    if (key !== `token:${userId}:${grantId}:${tokenId}` || now() >= tokenExpiresAt) return null;
+    return { id: tokenId, userId, grantId, scope, audience, grant: { clientId }, expiresAt: tokenExpiresAt / 1000 };
+  } } as unknown as KVNamespace };
+}
+
+function testSubscription(now: number): EventSubscriptionInput & { refreshBefore: string } {
   return {
     id: 'sub_synthetic',
     principal: 'owner@example.test',
@@ -426,6 +439,79 @@ describe('BridgeState Durable Object outbox', () => {
     await bridge.unsubscribe(subscription);
     expect((await storage.list({ prefix: 'subscription:' })).size).toBe(0);
     expect((await storage.list({ prefix: 'delivery:' })).size).toBe(0);
+  });
+
+  it.each([
+    ['standard', {}, 2],
+    ['until revoked', { expiresAt: undefined, metadata: { untilRevoked: true } }, 45],
+  ] as const)('keeps a %s mention listener through token expiry and restart until unsubscribe', async (_kind, grant, days) => {
+    let now = Date.parse('2026-10-04T12:00:00.000Z');
+    const tokenExpiresAt = now + 60_000;
+    const storage = new MemoryStorage();
+    const context = { storage, waitUntil: () => undefined };
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    const runtime = { ...testRuntime(memberFetch(), () => now), fetch };
+    const env = mentionGrantEnv(tokenExpiresAt, () => now, grant);
+    const subscription = { ...testSubscription(now), tokenExpiresAt, refreshBefore: null };
+    const bridge = new BridgeStateDO(context as never, env, runtime);
+    await grantUser(bridge);
+    await expect(bridge.subscribe(subscription)).resolves.toEqual({ id: subscription.id, refreshBefore: null });
+    now += days * 86_400_000;
+    const restarted = new BridgeStateDO(context as never, env, runtime);
+    await restarted.alarm();
+    await expect(restarted.getAdminRuntimeStatus(subscription.principal, now)).resolves.toMatchObject({ activeSubscriptions: 1 });
+    await expect(restarted.recordMention(candidate)).resolves.toMatchObject({ status: 'accepted' });
+    now += 1_000;
+    await restarted.alarm();
+    expect(fetch).toHaveBeenCalledOnce();
+    await expect(restarted.listPendingMentions(subscription.principal, { ...testAuthorization, tokenId: 'new' }, 10))
+      .resolves.toMatchObject({ events: [{ messageId: candidate.messageId }] });
+    await restarted.unsubscribe(subscription);
+    await expect(restarted.getAdminRuntimeStatus(subscription.principal, now)).resolves.toEqual({ state: 'idle', activeSubscriptions: 0 });
+  });
+
+  it.each([
+    ['revoked', null],
+    ['expired', { expiresAt: 1 }],
+    ['missing expiry without consent', { expiresAt: undefined }],
+    ['missing refresh token', { refreshTokenId: undefined }],
+    ['other grant', { id: 'replacement' }],
+    ['other owner', { userId: 'other@example.test' }],
+    ['other client', { clientId: 'other' }],
+    ['other resource', { resource: 'https://other.example.test/mcp' }],
+    ['lost reply scope', { scope: ['discord:read'] }],
+  ] as const)('stops delivery on a %s grant after token expiry', async (_reason, change) => {
+    let now = Date.parse('2026-10-04T12:00:00.000Z');
+    const tokenExpiresAt = now + 60_000;
+    const storage = new MemoryStorage();
+    const env = mentionGrantEnv(tokenExpiresAt, () => now);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    const bridge = new BridgeStateDO({ storage, waitUntil: () => undefined } as never, env,
+      { ...testRuntime(memberFetch(), () => now), fetch });
+    await bridge.subscribe({ ...testSubscription(now), tokenExpiresAt, refreshBefore: null });
+    await grantUser(bridge);
+    await bridge.recordMention(candidate);
+    now = tokenExpiresAt;
+    env.OAUTH_KV = mentionGrantEnv(tokenExpiresAt, () => now, change).OAUTH_KV;
+    await bridge.alarm();
+    expect((await storage.list({ prefix: 'subscription:' })).size).toBe(0);
+    expect((await storage.list({ prefix: 'delivery:' })).size).toBe(0);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale registration and respects early token revocation even with a live grant', async () => {
+    const now = Date.parse('2026-10-04T12:00:00.000Z');
+    const tokenExpiresAt = now + 60_000;
+    const storage = new MemoryStorage();
+    const env = mentionGrantEnv(tokenExpiresAt, () => now);
+    const bridge = new BridgeStateDO({ storage, waitUntil: () => undefined } as never, env, testRuntime());
+    const subscription = { ...testSubscription(now), refreshBefore: null, tokenExpiresAt };
+    await expect(bridge.subscribe({ ...subscription, tokenExpiresAt: now - 1 })).rejects.toThrow('no longer active');
+    await bridge.subscribe(subscription);
+    env.OAUTH_KV = mentionGrantEnv(tokenExpiresAt, () => tokenExpiresAt).OAUTH_KV;
+    await bridge.alarm();
+    expect((await storage.list({ prefix: 'subscription:' })).size).toBe(0);
+    await expect(bridge.subscribe(subscription)).rejects.toThrow('no longer active');
   });
 
   it('stops an event subscription as soon as its OAuth access-token record is revoked', async () => {

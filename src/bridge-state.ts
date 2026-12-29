@@ -4,6 +4,7 @@ import { TYPING_PREFIX, TYPING_GLOBAL_KEY, TYPING_TIMEOUT_MS, TYPING_LEASE_MS, t
 import {
   MENTION_EVENT_NAME,
   canonicalJson,
+  subscriptionActiveAt,
   toMentionEvent,
   type EventSubscription,
   type EventAuthorizationReference,
@@ -104,6 +105,17 @@ interface OAuthTokenRecord {
   audience?: string | string[];
   scope?: string[];
   grant?: { clientId?: string; scope?: string[] };
+}
+
+interface OAuthGrantRecord {
+  id: string;
+  userId: string;
+  clientId: string;
+  resource: string;
+  scope: string[];
+  refreshTokenId: string;
+  expiresAt?: number;
+  metadata?: { untilRevoked?: boolean };
 }
 
 const SESSION_KEY = 'gateway:session';
@@ -268,7 +280,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       const subscriptions = await transaction.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
       const event = toMentionEvent(origin);
       for (const subscription of subscriptions.values()) {
-        if (subscription.name !== MENTION_EVENT_NAME || Date.parse(subscription.refreshBefore) <= now) continue;
+        if (subscription.name !== MENTION_EVENT_NAME || !subscriptionActiveAt(subscription, now)) continue;
         // Existing subscriptions gain recovery ownership on their next accepted mention.
         subscription.recoveryId ??= crypto.randomUUID();
         await transaction.put(`${SUBSCRIPTION_PREFIX}${subscription.id}`, subscription);
@@ -366,7 +378,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       const access = subscription?.authorization;
       if (subscription?.principal === principal && subscription.recoveryId === recipient.recoveryId && access &&
           access.grantId === authorization.grantId && access.clientId === authorization.clientId &&
-          access.audience === authorization.audience && Date.parse(subscription.refreshBefore) > this.now() &&
+          access.audience === authorization.audience && subscriptionActiveAt(subscription, this.now()) &&
           await this.isSubscriptionAuthorized(subscription)) return true;
     }
     return false;
@@ -517,7 +529,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     this.assertAdminOwner(ownerEmail);
     if (!Number.isFinite(now)) throw new TypeError('Runtime status time is invalid.');
     const subscriptions = await this.ctx.storage.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
-    const unexpired = [...subscriptions.values()].filter((item) => item.name === MENTION_EVENT_NAME && Date.parse(item.refreshBefore) > now);
+    const unexpired = [...subscriptions.values()].filter((item) => item.name === MENTION_EVENT_NAME && subscriptionActiveAt(item, now));
     if (!unexpired.length) return { state: 'idle', activeSubscriptions: 0 };
     if (!this.env.OAUTH_KV || !canonicalIssuer(this.env.MCP_ISSUER_URL) || !this.env.ACCESS_OWNER_EMAIL?.trim()) {
       return { state: 'unavailable', activeSubscriptions: null };
@@ -835,7 +847,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     return names as Record<string, string>;
   }
 
-  async subscribe(input: EventSubscriptionInput): Promise<{ id: string; refreshBefore: string }> {
+  async subscribe(input: EventSubscriptionInput): Promise<Pick<EventSubscription, 'id' | 'refreshBefore'>> {
     let phase: SubscriptionPhase = 'validation';
     let subscriptionStored = false;
     try {
@@ -844,9 +856,8 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       phase = 'storage';
       await this.pruneExpiredSubscriptions();
       phase = 'validation';
-      const expiration = Date.parse(input.refreshBefore);
-      if (!Number.isFinite(expiration) || expiration <= now) throw new TypeError('Subscription expiry must be in the future.');
-      const refreshBefore = new Date(expiration).toISOString();
+      if (!subscriptionActiveAt(input, now)) throw new TypeError('Subscription expiry must be in the future.');
+      const refreshBefore = input.refreshBefore === null ? null : new Date(input.refreshBefore).toISOString();
       const key = `${SUBSCRIPTION_PREFIX}${input.id}`;
       phase = 'storage';
       const current = await this.ctx.storage.get<EventSubscription>(key);
@@ -860,6 +871,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
         secret: input.secret,
         refreshBefore,
         authorization: input.authorization,
+        tokenExpiresAt: input.tokenExpiresAt,
         ...(rotated
           ? { previousSecret: current.secret, previousSecretUntil: now + 5 * 60_000 }
           : current?.previousSecret && (current.previousSecretUntil ?? 0) > now
@@ -867,7 +879,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
             : {}),
       };
       phase = 'authorization';
-      if (!await this.isSubscriptionAuthorized(subscription)) {
+      if (!await this.isSubscriptionAuthorized(subscription, true)) {
         throw new TypeError('The OAuth authorization is no longer active.');
       }
       phase = 'storage';
@@ -1030,7 +1042,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
   private async ensureGateway(): Promise<void> {
     const subscriptions = await this.ctx.storage.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
     if (![...subscriptions.values()].some((subscription) => subscription.name === MENTION_EVENT_NAME &&
-        Date.parse(subscription.refreshBefore) > this.now())) {
+        subscriptionActiveAt(subscription, this.now()))) {
       await this.stopGateway();
       return;
     }
@@ -1384,7 +1396,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     const active: EventSubscription[] = [];
     for (const subscription of subscriptions.values()) {
       if ((subscription.name !== TASK_CAPTURED_EVENT_NAME && subscription.name !== TASK_REMINDER_EVENT_NAME) ||
-          Date.parse(subscription.refreshBefore) <= this.now()) continue;
+          !subscriptionActiveAt(subscription, this.now())) continue;
       try {
         if (await this.isSubscriptionAuthorized(subscription)) active.push(subscription);
       } catch {
@@ -1543,7 +1555,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
         const currentSubscriptions = await transaction.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
         for (const subscription of subscriptions) {
           const current = currentSubscriptions.get(`${SUBSCRIPTION_PREFIX}${subscription.id}`);
-          if (!current || current.name !== TASK_CAPTURED_EVENT_NAME || Date.parse(current.refreshBefore) <= this.now()) continue;
+          if (!current || current.name !== TASK_CAPTURED_EVENT_NAME || !subscriptionActiveAt(current, this.now())) continue;
           const event = toTaskEvent(created, TASK_CAPTURED_EVENT_NAME, this.now());
           await transaction.put<PendingDelivery>(deliveryKey(subscription.id, event.eventId), {
             subscriptionId: subscription.id, event, attempts: 0, nextAttemptAt: this.now() + 1_000,
@@ -1604,7 +1616,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
         const currentSubscriptions = await transaction.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
         for (const subscription of reminderSubscriptions) {
           const latest = currentSubscriptions.get(`${SUBSCRIPTION_PREFIX}${subscription.id}`);
-          if (!latest || latest.name !== TASK_REMINDER_EVENT_NAME || Date.parse(latest.refreshBefore) <= this.now()) continue;
+          if (!latest || latest.name !== TASK_REMINDER_EVENT_NAME || !subscriptionActiveAt(latest, this.now())) continue;
           const event = toTaskEvent(updated, TASK_REMINDER_EVENT_NAME, this.now());
           await transaction.put<PendingDelivery>(deliveryKey(subscription.id, event.eventId), {
             subscriptionId: subscription.id, event, attempts: 0, nextAttemptAt: this.now() + 1_000,
@@ -1709,7 +1721,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       const stored = mentionEvent ? await this.ctx.storage.get<StoredOrigin>(`origin:${delivery.event.eventId}`) : undefined;
       const taskId = 'task_id' in delivery.event.data ? delivery.event.data.task_id : undefined;
       const task = taskId ? await this.ctx.storage.get<TrackedTask>(taskKey(taskId)) : undefined;
-      if (!subscription || Date.parse(subscription.refreshBefore) <= this.now() ||
+      if (!subscription || !subscriptionActiveAt(subscription, this.now()) ||
           mentionEvent && (!stored || stored.expiresAt <= this.now()) || !mentionEvent && !task) {
         await this.ctx.storage.delete(key);
         continue;
@@ -1803,7 +1815,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     await this.retryDelivery(key, delivery);
   }
 
-  private async isSubscriptionAuthorized(subscription: EventSubscription): Promise<boolean> {
+  private async isSubscriptionAuthorized(subscription: EventSubscription, registering = false): Promise<boolean> {
     const configuredOwner = this.env.ACCESS_OWNER_EMAIL?.trim().toLowerCase();
     const authorization = subscription.authorization;
     const issuer = canonicalIssuer(this.env.MCP_ISSUER_URL);
@@ -1813,13 +1825,29 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     if (!configuredOwner || subscription.principal.trim().toLowerCase() !== configuredOwner ||
         (!isMentionSubscription && (!isTaskSubscription || !this.taskReminderChannels().length)) || !authorization || !issuer || !kv ||
         authorization.audience !== `${issuer}/mcp`) return false;
+    // Only new mention subscriptions can outlive their original access token.
+    // Recheck the original grant on every use. A new grant cannot inherit it.
+    const { tokenExpiresAt } = subscription;
+    if (tokenExpiresAt !== undefined) {
+      if (!isMentionSubscription || !Number.isSafeInteger(tokenExpiresAt) || tokenExpiresAt <= 0) return false;
+      const grant = await kv.get<OAuthGrantRecord>(`grant:${subscription.principal}:${authorization.grantId}`, { type: 'json' });
+      if (!grant || grant.id !== authorization.grantId || grant.userId !== subscription.principal ||
+          grant.clientId !== authorization.clientId || grant.resource !== authorization.audience ||
+          typeof grant.refreshTokenId !== 'string' || !grant.refreshTokenId || !Array.isArray(grant.scope) ||
+          !grant.scope.includes('discord:read') || !grant.scope.includes('discord:reply')) return false;
+      if (grant.expiresAt === undefined) {
+        if (grant.metadata?.untilRevoked !== true) return false;
+      } else if (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt * 1_000 <= this.now()) return false;
+      if (!registering && tokenExpiresAt <= this.now()) return true;
+    }
     const token = await kv.get<OAuthTokenRecord>(
       `token:${subscription.principal}:${authorization.grantId}:${authorization.tokenId}`,
       { type: 'json' },
     );
     if (!token || token.id !== authorization.tokenId || token.userId !== subscription.principal ||
         token.grantId !== authorization.grantId || typeof token.expiresAt !== 'number' ||
-        token.expiresAt * 1_000 <= this.now() || token.grant?.clientId !== authorization.clientId) return false;
+        token.expiresAt * 1_000 <= this.now() || token.grant?.clientId !== authorization.clientId ||
+        (tokenExpiresAt !== undefined && token.expiresAt * 1_000 !== tokenExpiresAt)) return false;
     const audience = token.audience;
     if (!(audience === authorization.audience || Array.isArray(audience) && audience.includes(authorization.audience))) return false;
     const scopes = token.scope ?? token.grant?.scope ?? [];
@@ -1940,7 +1968,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
             stored.expiresAt > this.now() && stored.reply?.status !== 'replied' &&
             canonicalJson(currentPolicy) === canonicalJson(policy) && !!subscription &&
             canonicalJson(subscription) === canonicalJson(recipient) &&
-            Date.parse(subscription.refreshBefore) > this.now();
+            subscriptionActiveAt(subscription, this.now());
         });
         if (valid) { eligible = origin; break; }
       }
@@ -1969,7 +1997,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     for (const recipient of origin.recipients ?? []) {
       const subscription = await this.ctx.storage.get<EventSubscription>(`${SUBSCRIPTION_PREFIX}${recipient.id}`);
       if (subscription?.recoveryId === recipient.recoveryId &&
-          Date.parse(subscription.refreshBefore) > this.now() && await this.isSubscriptionAuthorized(subscription)) return subscription;
+          subscriptionActiveAt(subscription, this.now()) && await this.isSubscriptionAuthorized(subscription)) return subscription;
     }
     return null;
   }
@@ -2013,7 +2041,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       const subscriptions = await transaction.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
       const taskMonitoringEnabled = this.taskReminderChannels().length > 0 && [...subscriptions.values()].some((subscription) =>
         (subscription.name === TASK_CAPTURED_EVENT_NAME || subscription.name === TASK_REMINDER_EVENT_NAME) &&
-        Date.parse(subscription.refreshBefore) > this.now());
+        subscriptionActiveAt(subscription, this.now()));
       const taskLease = await transaction.get<{ until?: number }>(TASK_SCAN_LEASE_KEY);
       const taskScanAt = taskMonitoringEnabled
         ? Math.max(await transaction.get<number>(TASK_SCAN_AT_KEY) ?? this.now() + TASK_SCAN_CONTINUE_MS,
@@ -2039,7 +2067,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     const subscriptions = await this.ctx.storage.list<EventSubscription>({ prefix: SUBSCRIPTION_PREFIX });
     for (const [key, subscription] of subscriptions) {
       let authorized = false;
-      if (Date.parse(subscription.refreshBefore) > now) {
+      if (subscriptionActiveAt(subscription, now)) {
         try {
           authorized = await this.isSubscriptionAuthorized(subscription);
         } catch {

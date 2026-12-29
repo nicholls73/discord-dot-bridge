@@ -20,13 +20,24 @@ export interface EventSubscriptionIdentity {
   url: string;
 }
 
-export interface EventSubscription extends EventSubscriptionIdentity {
+export interface EventSubscriptionInput extends EventSubscriptionIdentity {
   secret: string;
-  refreshBefore: string;
+  refreshBefore: string | null;
   authorization?: EventAuthorizationReference;
+  /** Original token deadline (ms) for grant-backed mention subscriptions only. */
+  tokenExpiresAt?: number;
+}
+
+export interface EventSubscription extends EventSubscriptionInput {
   recoveryId?: string;
   previousSecret?: string;
   previousSecretUntil?: number;
+}
+
+export function subscriptionActiveAt(subscription: EventSubscription, now: number): boolean {
+  return subscription.refreshBefore === null
+    ? subscription.name === MENTION_EVENT_NAME && Number.isFinite(subscription.tokenExpiresAt)
+    : Date.parse(subscription.refreshBefore) > now;
 }
 
 export interface MentionEvent {

@@ -25,6 +25,7 @@ import adminCss from './admin.css.txt';
 
 const SUPPORTED_SCOPES = [READ_SCOPE, REPLY_SCOPE, CHANNEL_READ_SCOPE, MESSAGE_SEND_SCOPE, MESSAGE_EDIT_SCOPE, POLICY_MANAGE_SCOPE, TASK_MANAGE_SCOPE];
 const SUPPORTED_SCOPE_SET = new Set(SUPPORTED_SCOPES);
+const DEFAULT_GRANT_SECONDS = 30 * 24 * 60 * 60;
 const OPTIONAL_CHANNEL_SCOPES = [CHANNEL_READ_SCOPE, MESSAGE_SEND_SCOPE, MESSAGE_EDIT_SCOPE, TASK_MANAGE_SCOPE];
 const HTML_HEADERS = {
   'cache-control': 'no-store',
@@ -53,6 +54,14 @@ export function createOAuthProvider(env: Env, verifyAccess: ConsentVerifier = ac
     },
     authorizeEndpoint: '/authorize',
     tokenEndpoint: '/oauth/token',
+    // The provider only accepts a finite override at code exchange. Default every
+    // unmarked consent to 30 days, including codes issued before this option existed.
+    refreshTokenTTL: undefined,
+    tokenExchangeCallback({ grantType, props }) {
+      if (grantType === 'authorization_code' && props?.untilRevoked !== true) {
+        return { refreshTokenTTL: DEFAULT_GRANT_SECONDS };
+      }
+    },
     clientRegistrationEndpoint: '/oauth/register',
     scopesSupported: SUPPORTED_SCOPES,
     requiredScopes: [READ_SCOPE, REPLY_SCOPE],
@@ -162,6 +171,16 @@ export async function handleAuthorization(
                         </label>)}
                       </div>
                     </fieldset>
+                    <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-4 hover:bg-muted/50">
+                      <input type="checkbox" name="until_revoked" value="yes" className="mt-0.5 size-4 shrink-0 accent-primary"
+                        aria-labelledby="lifetime-title" aria-describedby="lifetime-description" />
+                      <span>
+                        <span id="lifetime-title" className="text-sm font-medium">Keep connected until revoked</span>
+                        <span id="lifetime-description" className="mt-1 block text-sm leading-5 text-muted-foreground">
+                          This client can renew all permissions you select above until you revoke access. Leave unchecked to require sign-in again after 30 days.
+                        </span>
+                      </span>
+                    </label>
                     {requestedScopes.includes(POLICY_MANAGE_SCOPE) ? <Alert className="border-amber-200 bg-amber-50 text-amber-950">
                       <CircleAlert aria-hidden="true" />
                       <AlertTitle>Policy management</AlertTitle>
@@ -249,12 +268,13 @@ export async function handleAuthorization(
       offeredScopeSet.has(scope) && submittedScopes.has(scope) && approved.request.scope.includes(scope));
     if (!approvedScopes.includes(READ_SCOPE)) return plain('The discord:read scope is required', 400);
 
+    const lifetime = form.get('until_revoked') === 'yes' ? { untilRevoked: true } : {};
     const completed = await oauth.completeAuthorization({
       request: approved.request,
       userId: owner,
-      metadata: {},
+      metadata: lifetime,
       scope: approvedScopes,
-      props: { email: owner },
+      props: { email: owner, ...lifetime },
     });
     const headers = new Headers(approved.headers);
     headers.set('cache-control', 'no-store');
