@@ -859,9 +859,6 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       if (!subscriptionActiveAt(input, now)) throw new TypeError('Subscription expiry must be in the future.');
       const refreshBefore = input.refreshBefore === null ? null : new Date(input.refreshBefore).toISOString();
       const key = `${SUBSCRIPTION_PREFIX}${input.id}`;
-      phase = 'storage';
-      const current = await this.ctx.storage.get<EventSubscription>(key);
-      const rotated = current && current.secret !== input.secret;
       const subscription: EventSubscription = {
         id: input.id,
         principal: input.principal,
@@ -872,11 +869,6 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
         refreshBefore,
         authorization: input.authorization,
         tokenExpiresAt: input.tokenExpiresAt,
-        ...(rotated
-          ? { previousSecret: current.secret, previousSecretUntil: now + 5 * 60_000 }
-          : current?.previousSecret && (current.previousSecretUntil ?? 0) > now
-            ? { previousSecret: current.previousSecret, previousSecretUntil: current.previousSecretUntil }
-            : {}),
       };
       phase = 'authorization';
       if (!await this.isSubscriptionAuthorized(subscription, true)) {
@@ -886,11 +878,23 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       await this.ctx.storage.transaction(async (transaction) => {
         // Intake or unsubscribe may have run during the OAuth check above.
         const latest = await transaction.get<EventSubscription>(key);
-        subscription.recoveryId = latest?.authorization?.grantId === input.authorization?.grantId &&
-          latest?.authorization?.clientId === input.authorization?.clientId &&
-          latest?.authorization?.audience === input.authorization?.audience
-          ? latest?.recoveryId ?? crypto.randomUUID() : crypto.randomUUID();
-        await transaction.put(key, subscription);
+        const sameGrant = latest && subscriptionActiveAt(latest, this.now()) &&
+          latest.authorization?.grantId === input.authorization?.grantId &&
+          latest.authorization?.clientId === input.authorization?.clientId &&
+          latest.authorization?.audience === input.authorization?.audience;
+        // The callback identity can be reused by a different grant. Never transfer
+        // queued events, recovery rights or signing history to its replacement.
+        if (latest && !sameGrant) await clearOutbox(transaction, input.id);
+        const previous = sameGrant ? latest : undefined;
+        await transaction.put<EventSubscription>(key, {
+          ...subscription,
+          recoveryId: previous?.recoveryId ?? crypto.randomUUID(),
+          ...(previous && previous.secret !== input.secret
+            ? { previousSecret: previous.secret, previousSecretUntil: now + 5 * 60_000 }
+            : previous?.previousSecret && (previous.previousSecretUntil ?? 0) > now
+              ? { previousSecret: previous.previousSecret, previousSecretUntil: previous.previousSecretUntil }
+              : {}),
+        });
       });
       subscriptionStored = true;
       logSubscriptionDiagnostic(phase, 'succeeded', { subscriptionStored });
@@ -917,8 +921,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       if (!current || current.principal !== identity.principal || current.name !== identity.name ||
           current.url !== identity.url || canonicalJson(current.arguments) !== canonicalJson(identity.arguments)) return;
       await transaction.delete(key);
-      const outbox = await transaction.list<PendingDelivery>({ prefix: `${DELIVERY_PREFIX}${identity.id}:` });
-      for (const deliveryKey of outbox.keys()) await transaction.delete(deliveryKey);
+      await clearOutbox(transaction, identity.id);
     });
     if (identity.name === MENTION_EVENT_NAME) await this.ensureGateway();
     await this.scheduleNextWake();
@@ -1722,7 +1725,9 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       const taskId = 'task_id' in delivery.event.data ? delivery.event.data.task_id : undefined;
       const task = taskId ? await this.ctx.storage.get<TrackedTask>(taskKey(taskId)) : undefined;
       if (!subscription || !subscriptionActiveAt(subscription, this.now()) ||
-          mentionEvent && (!stored || stored.expiresAt <= this.now()) || !mentionEvent && !task) {
+          mentionEvent && (!stored || stored.expiresAt <= this.now() || stored.recipients &&
+            !stored.recipients.some((r) => r.id === subscription.id && r.recoveryId === subscription.recoveryId)) ||
+          !mentionEvent && !task) {
         await this.ctx.storage.delete(key);
         continue;
       }
@@ -1790,6 +1795,8 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
           await this.sendDelivery(key, subscription, delivery);
         });
       } else {
+        // Replacing a grant or unsubscribing clears its queue during the checks above.
+        if (!await this.ctx.storage.get(key)) continue;
         await this.sendDelivery(key, subscription, delivery);
       }
     }
@@ -1828,25 +1835,29 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     // Only new mention subscriptions can outlive their original access token.
     // Recheck the original grant on every use. A new grant cannot inherit it.
     const { tokenExpiresAt } = subscription;
+    const token = registering || tokenExpiresAt === undefined || tokenExpiresAt > this.now()
+      ? await kv.get<OAuthTokenRecord>(`token:${subscription.principal}:${authorization.grantId}:${authorization.tokenId}`, { type: 'json' })
+      : null;
+    const grant = tokenExpiresAt === undefined ? null : await kv.get<OAuthGrantRecord>(
+      `grant:${subscription.principal}:${authorization.grantId}`, { type: 'json' },
+    );
+    // The token can age out during a KV read. Decide once after both lookups.
+    const checkedAt = this.now();
+    if (!subscriptionActiveAt(subscription, checkedAt)) return false;
     if (tokenExpiresAt !== undefined) {
       if (!isMentionSubscription || !Number.isSafeInteger(tokenExpiresAt) || tokenExpiresAt <= 0) return false;
-      const grant = await kv.get<OAuthGrantRecord>(`grant:${subscription.principal}:${authorization.grantId}`, { type: 'json' });
       if (!grant || grant.id !== authorization.grantId || grant.userId !== subscription.principal ||
           grant.clientId !== authorization.clientId || grant.resource !== authorization.audience ||
           typeof grant.refreshTokenId !== 'string' || !grant.refreshTokenId || !Array.isArray(grant.scope) ||
           !grant.scope.includes('discord:read') || !grant.scope.includes('discord:reply')) return false;
       if (grant.expiresAt === undefined) {
         if (grant.metadata?.untilRevoked !== true) return false;
-      } else if (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt * 1_000 <= this.now()) return false;
-      if (!registering && tokenExpiresAt <= this.now()) return true;
+      } else if (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt * 1_000 <= checkedAt) return false;
+      if (!registering && tokenExpiresAt <= checkedAt) return true;
     }
-    const token = await kv.get<OAuthTokenRecord>(
-      `token:${subscription.principal}:${authorization.grantId}:${authorization.tokenId}`,
-      { type: 'json' },
-    );
     if (!token || token.id !== authorization.tokenId || token.userId !== subscription.principal ||
         token.grantId !== authorization.grantId || typeof token.expiresAt !== 'number' ||
-        token.expiresAt * 1_000 <= this.now() || token.grant?.clientId !== authorization.clientId ||
+        token.expiresAt * 1_000 <= checkedAt || token.grant?.clientId !== authorization.clientId ||
         (tokenExpiresAt !== undefined && token.expiresAt * 1_000 !== tokenExpiresAt)) return false;
     const audience = token.audience;
     if (!(audience === authorization.audience || Array.isArray(audience) && audience.includes(authorization.audience))) return false;
@@ -1880,8 +1891,7 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
       if (!current || current.refreshBefore !== subscription.refreshBefore ||
           current.authorization?.tokenId !== subscription.authorization?.tokenId) return;
       await transaction.delete(key);
-      const outbox = await transaction.list<PendingDelivery>({ prefix: `${DELIVERY_PREFIX}${subscription.id}:` });
-      for (const key of outbox.keys()) await transaction.delete(key);
+      await clearOutbox(transaction, subscription.id);
     });
   }
 
@@ -2116,6 +2126,11 @@ export class BridgeStateDO extends DurableObject<Env> implements OriginStore, Me
     await this.ctx.storage.delete(GATEWAY_ALARM_KEY);
     if (socket && (socket.readyState === 0 || socket.readyState === 1)) socket.close(1000, 'No active subscriptions');
   }
+}
+
+async function clearOutbox(transaction: DurableObjectTransaction, subscriptionId: string): Promise<void> {
+  const outbox = await transaction.list<PendingDelivery>({ prefix: `${DELIVERY_PREFIX}${subscriptionId}:` });
+  for (const key of outbox.keys()) await transaction.delete(key);
 }
 
 function deliveryKey(subscriptionId: string, eventId: string): string {

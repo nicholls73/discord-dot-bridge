@@ -105,8 +105,8 @@ async function grantUser(bridge: BridgeStateDO, userId = candidate.authorId) {
   await bridge.mutateDiscordAuthorization({ action: 'grant-user', guildId: candidate.guildId, id: userId });
 }
 
-function mentionGrantEnv(tokenExpiresAt: number, now: () => number, change: object | null = {}) {
-  const { grantId, clientId, tokenId, audience } = testAuthorization;
+function mentionGrantEnv(tokenExpiresAt: number, now: () => number, change: object | null = {}, auth = testAuthorization) {
+  const { grantId, clientId, tokenId, audience } = auth;
   const userId = 'owner@example.test';
   const scope = ['discord:read', 'discord:reply'];
   const grant = change && { id: grantId, clientId, userId, scope, resource: audience, refreshTokenId: 'refresh',
@@ -497,6 +497,50 @@ describe('BridgeState Durable Object outbox', () => {
     expect((await storage.list({ prefix: 'subscription:' })).size).toBe(0);
     expect((await storage.list({ prefix: 'delivery:' })).size).toBe(0);
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps a listener if its token expires during the last token lookup', async () => {
+    let now = Date.parse('2026-10-04T12:00:00.000Z');
+    const tokenExpiresAt = now + 60_000;
+    const env = mentionGrantEnv(tokenExpiresAt, () => now);
+    const storage = new MemoryStorage();
+    const bridge = new BridgeStateDO({ storage, waitUntil: () => undefined } as never, env,
+      testRuntime(memberFetch(), () => now));
+    const subscription = { ...testSubscription(now), tokenExpiresAt, refreshBefore: null };
+    await bridge.subscribe(subscription);
+    const kv = env.OAUTH_KV;
+    env.OAUTH_KV = { get: async (key: string) => {
+      if (key.startsWith('token:')) now = tokenExpiresAt;
+      return kv.get(key, 'json');
+    } } as unknown as KVNamespace;
+    await bridge.alarm();
+    expect(now).toBe(tokenExpiresAt);
+    await expect(bridge.getAdminRuntimeStatus(subscription.principal, now)).resolves.toMatchObject({ activeSubscriptions: 1 });
+  });
+
+  it.each([true, false])('preserves queued mentions and signing history only for the same grant (same: %s)', async (same) => {
+    let now = Date.parse('2026-10-04T12:00:00.000Z');
+    const tokenExpiresAt = now + 60_000;
+    const env = mentionGrantEnv(tokenExpiresAt, () => now);
+    const other = { ...testAuthorization, grantId: 'other', tokenId: 'b'.repeat(64) };
+    const initial = env.OAUTH_KV;
+    const replacement = mentionGrantEnv(tokenExpiresAt, () => now, {}, other).OAUTH_KV;
+    env.OAUTH_KV = { get: (key: string) => (key.includes(':other') ? replacement : initial).get(key, 'json') } as unknown as KVNamespace;
+    const storage = new MemoryStorage();
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    const bridge = new BridgeStateDO({ storage, waitUntil: () => undefined } as never, env,
+      { ...testRuntime(memberFetch(), () => now), fetch });
+    const subscription = { ...testSubscription(now), tokenExpiresAt, refreshBefore: null };
+    await bridge.subscribe(subscription);
+    await grantUser(bridge);
+    await bridge.recordMention(candidate);
+    await bridge.subscribe({ ...subscription, authorization: same ? testAuthorization : other,
+      secret: `whsec_${Buffer.alloc(32, 5).toString('base64')}` });
+    now += 1_000;
+    await bridge.alarm();
+    expect(fetch).toHaveBeenCalledTimes(same ? 1 : 0);
+    const saved = await storage.get<{ previousSecret?: string }>(`subscription:${subscription.id}`);
+    expect(saved?.previousSecret).toBe(same ? subscription.secret : undefined);
   });
 
   it('rejects stale registration and respects early token revocation even with a live grant', async () => {
